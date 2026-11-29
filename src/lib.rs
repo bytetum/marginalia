@@ -25,4 +25,5 @@ pub mod service;
 
 // Access
 pub mod api;
+pub mod math;
 pub mod mcp;

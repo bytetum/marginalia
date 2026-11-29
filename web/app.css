@@ -122,9 +122,35 @@ ul.list .snippet { display: block; font-size: .9rem; margin-top: .15rem; }
 .article pre { overflow-x: auto; padding: .75rem; background: var(--card); border: 1px solid var(--line); border-radius: 6px; font-size: .9rem; line-height: 1.4; }
 .article code { font-size: .9em; }
 .article blockquote { margin-left: 0; padding-left: 1rem; border-left: 3px solid var(--line); color: var(--muted); }
-.article table { border-collapse: collapse; display: block; overflow-x: auto; }
+/* break-word, not the article's anywhere: a cell is never narrower than its longest word, so a wide cell (a formula)
+   makes the table scroll sideways instead of squeezing the other columns to one letter a line. */
+.article table { border-collapse: collapse; display: block; overflow-x: auto; overflow-wrap: break-word; }
 .article th, .article td { border: 1px solid var(--line); padding: .25rem .5rem; }
 .article h1, .article h2, .article h3 { font-family: var(--sans); line-height: 1.25; }
+
+/* Maths: MathML that the server makes from the article's TeX (src/math.rs). */
+@font-face { font-family: "Latin Modern Math"; src: local("Latin Modern Math"), local("LatinModernMath-Regular"), url("vendor/fonts/latin-modern-math/latinmodern-math.woff2") format("woff2"); font-display: swap; }
+math { font-family: "Latin Modern Math", "STIX Two Math", "Cambria Math", math; font-size: 1.05em; }
+math mtext { font-family: var(--serif); }
+/* A display formula keeps its own line; one wider than the page scrolls sideways instead of widening the page. */
+.math-display { display: block; margin: 1em 0; padding: .2em 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
+code.tex { white-space: pre-wrap; }
+/* Layout of aligned equations, cases and matrices: the classes pulldown-latex puts on its tables (from its styles.css). */
+mtable { border-spacing: 0; border-collapse: collapse; }
+mtd { padding-left: 0; padding-right: 0; }
+mtable.menv-alignlike > mtr > mtd:nth-child(odd), mtable.menv-cells-right > mtr > mtd, mtable.menv-multline > mtr > mtd:last-child, mtd.cell-right { text-align: right; text-align: -webkit-right; text-align: -moz-right; }
+mtable.menv-alignlike > mtr > mtd:nth-child(even), mtable.menv-cells-left > mtr > mtd, mtable.menv-multline > mtr > mtd:first-child, mtd.cell-left { text-align: left; }
+mtable.menv-alignlike { math-style: normal; } /* as in LaTeX, the rows of align are set in display style (full-size fractions) */
+mtable.menv-align > mtr > mtd:nth-child(2n + 3) { padding-left: 1em; }
+mtable.menv-cases > mtr > mtd:first-child { padding-right: 1em; }
+mtable.menv-arraylike > mtr > mtd { padding-left: .4em; padding-right: .4em; }
+mtable.menv-matrix > mtr > mtd:first-child { padding-left: 0; }
+mtable.menv-matrix > mtr > mtd:last-child { padding-right: 0; }
+mtr:last-child > mtd:empty:only-child { display: none; }
+mtd.menv-left-solid { border-left: .06em solid; }
+mtd.menv-right-solid { border-right: .06em solid; }
+mtr.menv-hline { border-top: .06em solid; }
+mo.small { font-size: 70%; }
 
 mark { background: var(--mark); color: inherit; border-radius: 2px; }
 

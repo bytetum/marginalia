@@ -4,6 +4,8 @@ use std::fmt::Display;
 
 use serde_json::{Value, json};
 
+use crate::math;
+
 /// Why a page could not be turned into an article.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -69,11 +71,15 @@ async fn via_firecrawl(client: &reqwest::Client, url: &str, key: &str) -> Result
 
 /// Pure: HTML page -> main article as Markdown (`html` is left `None`).
 pub fn html_to_article(html: &str, url: &str) -> Result<Extracted> {
-    let mut readability = dom_smoothie::Readability::new(html, Some(url), None).map_err(err)?;
+    // Formulas leave the page first (as placeholders) and come back as `$tex$` once the Markdown is made: see src/math.rs.
+    let document = dom_query::Document::from(html);
+    let formulas = math::lift(&document, html);
+    let mut readability = dom_smoothie::Readability::with_document(document, Some(url), None).map_err(err)?;
     let article = readability.parse().map_err(|e| err(format!("Readability could not find an article: {e}")))?;
     // Images cost tokens and carry no text for the agent.
     let converter = htmd::HtmlToMarkdown::builder().skip_tags(vec!["img", "picture", "figure", "script", "style"]).build();
-    let markdown = strip_empty_links(&converter.convert(&article.content).map_err(err)?).trim().to_string();
+    let markdown = strip_empty_links(&converter.convert(&article.content).map_err(err)?);
+    let markdown = math::restore(&markdown, &formulas).trim().to_string();
     if markdown.is_empty() {
         return Err(err("Readability found no article text"));
     }

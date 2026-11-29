@@ -181,6 +181,12 @@ PWA install: use it as a normal page (on a phone, "Add to Home Screen" gives a p
 
 Markdown is rendered on the server (`src/render.rs`, `pulldown-cmark`): raw HTML in an article is shown as text, links
 open in a new tab with `rel="noopener noreferrer"`, and links that are not http, https or mailto lose their `href`.
+Maths is kept as TeX in the Markdown (`$tex$` inline, `$$tex$$` on its own line) and shown as MathML, which the server
+makes from the TeX (`src/math.rs`, `pulldown-latex`): no script, and no markup taken from the article. When a page is
+saved, its formulas are found in whichever form the page carries them: raw TeX for MathJax or KaTeX (`$..$`, `\(..\)`,
+`$$..$$`, `\[..\]`), an image of the formula with the TeX in its `alt`, `<math>` with a TeX annotation, or
+`<script type="math/tex">`. A dollar sign that is not maths is stored as `\$`. An article saved before this keeps its
+old text until its URL is saved again.
 The static files (anything under `web/`, embedded in the binary and served publicly at its path, GET only) ship a
 Content-Security-Policy that allows only the page's own script (`script-src 'self'`: no inline script, no `blob:`, so script inside
 an EPUB cannot run). Styles, images and fonts are opened up (inline and `blob:` styles, `data:`/`blob:`/http(s) images)
