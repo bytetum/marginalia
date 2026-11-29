@@ -18,7 +18,14 @@ pub fn markdown_to_html(markdown: &str) -> String {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     // Marginalia links are never nested, so one flag tells the matching end tag what the start tag became.
     let mut link_is_anchor = true;
-    let events = Parser::new_ext(markdown, options).map(move |event| match event {
+    let events: Vec<Event> = Parser::new_ext(markdown, options).collect();
+    // "$200-$300" is a price range, not the formula "200-": as in Pandoc, a closing dollar sign right before a digit
+    // closes nothing. Markdown written before maths was rendered has such dollar signs without a backslash.
+    let prices: Vec<bool> = (0..events.len())
+        .map(|i| matches!(&events[i], Event::InlineMath(_)) && matches!(events.get(i + 1), Some(Event::Text(next)) if next.starts_with(|c: char| c.is_ascii_digit())))
+        .collect();
+    let events = events.into_iter().zip(prices).map(move |(event, price)| match event {
+        Event::InlineMath(tex) if price => Event::Text(CowStr::from(format!("${tex}$"))),
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         Event::Start(Tag::Link { dest_url, title, .. }) => {
             link_is_anchor = is_safe_url(&dest_url);
@@ -161,6 +168,8 @@ mod tests {
             assert!(!out.contains("<math") && !out.contains("class=\"tex\""), "{md} -> {out}");
         }
         assert!(markdown_to_html("It costs \\$5.").contains("It costs $5."));
+        assert!(markdown_to_html("An ereader for $200-$300, or $5/$10 a month.").contains("for $200-$300, or $5/$10 a month."));
+        assert!(markdown_to_html("With $n$ items and $2n$ pairs").contains("<math"), "a formula before a word is still maths");
     }
 
     #[test]
