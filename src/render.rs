@@ -5,17 +5,27 @@
 //! - Links get `rel="noopener noreferrer"` and `target="_blank"`. A link whose scheme is not http, https or mailto
 //!   (for example `javascript:` or `data:`) loses its `href`; its text stays.
 //! - An image with such a scheme loses its `src`.
+//! - Maths (`$tex$`, `$$tex$$`) becomes MathML made here from the TeX (src/math.rs), never markup taken from it.
 //!
 //! Relative and fragment URLs are kept as they are.
 
 use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 
+use crate::math;
+
 /// Render `markdown` to an HTML fragment (no `<html>` or `<body>`).
 pub fn markdown_to_html(markdown: &str) -> String {
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     // Marginalia links are never nested, so one flag tells the matching end tag what the start tag became.
     let mut link_is_anchor = true;
-    let events = Parser::new_ext(markdown, options).map(move |event| match event {
+    let events: Vec<Event> = Parser::new_ext(markdown, options).collect();
+    // "$200-$300" is a price range, not the formula "200-": as in Pandoc, a closing dollar sign right before a digit
+    // closes nothing. Markdown written before maths was rendered has such dollar signs without a backslash.
+    let prices: Vec<bool> = (0..events.len())
+        .map(|i| matches!(&events[i], Event::InlineMath(_)) && matches!(events.get(i + 1), Some(Event::Text(next)) if next.starts_with(|c: char| c.is_ascii_digit())))
+        .collect();
+    let events = events.into_iter().zip(prices).map(move |(event, price)| match event {
+        Event::InlineMath(tex) if price => Event::Text(CowStr::from(format!("${tex}$"))),
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
         Event::Start(Tag::Link { dest_url, title, .. }) => {
             link_is_anchor = is_safe_url(&dest_url);
@@ -35,11 +45,20 @@ pub fn markdown_to_html(markdown: &str) -> String {
             let dest_url = if is_safe_url(&dest_url) { dest_url } else { CowStr::from("") };
             Event::Start(Tag::Image { link_type, dest_url, title, id })
         }
+        Event::InlineMath(tex) => Event::Html(CowStr::from(math_html(&tex, false))),
+        Event::DisplayMath(tex) => Event::Html(CowStr::from(math_html(&tex, true))),
         other => other,
     });
     let mut out = String::with_capacity(markdown.len() * 3 / 2);
     html::push_html(&mut out, events);
     out
+}
+
+/// A formula as MathML. A display formula sits in a block that scrolls sideways when it is wider than the page.
+/// TeX the converter cannot parse is shown as its source.
+fn math_html(tex: &str, display: bool) -> String {
+    let inner = math::to_mathml(tex, display).unwrap_or_else(|| format!("<code class=\"tex\">{}</code>", escape_html(tex)));
+    if display { format!("<span class=\"math-display\">{inner}</span>") } else { inner }
 }
 
 /// Escape text for HTML element content and quoted attribute values.
@@ -131,6 +150,32 @@ mod tests {
         assert!(out.contains("<ol>"), "{out}");
         assert!(out.contains("<strong>bold</strong>"), "{out}");
         assert!(out.contains("<code>code</code>"), "{out}");
+    }
+
+    #[test]
+    fn maths_becomes_mathml() {
+        let out = markdown_to_html("Start with $\\text{circumference} = 2 \\pi r$ and\n\n$$\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}$$\n\n- item $x_1$ and *more*");
+        assert!(out.contains("<p>Start with <math display=\"inline\">"), "{out}");
+        assert!(out.contains("<span class=\"math-display\"><math display=\"block\">"), "{out}");
+        assert_eq!(out.matches("<math").count(), 3, "{out}");
+        assert!(!out.contains('$') && !out.contains("\\text") && out.contains("<em>more</em>"), "{out}");
+    }
+
+    #[test]
+    fn dollar_amounts_stay_text() {
+        for md in ["From $5 to $10 a month.", "It costs \\$5 and \\$10.", "Use `$HOME` and $ alone.", "Paid $1,000 (was $2,000)."] {
+            let out = markdown_to_html(md);
+            assert!(!out.contains("<math") && !out.contains("class=\"tex\""), "{md} -> {out}");
+        }
+        assert!(markdown_to_html("It costs \\$5.").contains("It costs $5."));
+        assert!(markdown_to_html("An ereader for $200-$300, or $5/$10 a month.").contains("for $200-$300, or $5/$10 a month."));
+        assert!(markdown_to_html("With $n$ items and $2n$ pairs").contains("<math"), "a formula before a word is still maths");
+    }
+
+    #[test]
+    fn maths_that_cannot_be_parsed_shows_its_escaped_source() {
+        let out = markdown_to_html("Broken $\\nosuchcommand{<b>}$ here");
+        assert!(out.contains("<code class=\"tex\">\\nosuchcommand{&lt;b&gt;}</code>"), "{out}");
     }
 
     #[test]

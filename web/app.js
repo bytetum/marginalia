@@ -16,7 +16,6 @@
   const SERVER_KEY = 'marginalia.server';
   const DEFAULT_SERVER = 'https://marginalia-bytetum.taild98079.ts.net';
   const PAGE = 50;
-  const BLOCKS = 'p,li,h1,h2,h3,h4,h5,h6,blockquote,pre,td,th,div,tr';
 
   const $app = document.getElementById('app');
   const $nav = document.getElementById('nav');
@@ -392,33 +391,25 @@
 
   // ---------- reader ----------
 
-  // Text of `root` with whitespace collapsed, plus for each character where it came from. A virtual space is
-  // inserted between text nodes of different blocks, because a selection spanning paragraphs has a newline there.
+  // What a passage is compared by: no whitespace, and Unicode's NFKC form. A selection has line breaks between
+  // paragraphs and, across a formula, between its symbols, which it also gives as the styled letters on screen (𝑥 for
+  // the x in the page's text), so only this form of a highlight's text is found again in the page.
+  const squash = (s) => s.normalize('NFKC').replace(/\s+/g, '');
+
+  // The squashed text of `root`, plus for each of its characters the text node and offsets it came from.
   function indexText(root) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const chars = [];
     const map = [];
-    let lastSpace = true;
-    let prevBlock = null;
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const block = node.parentElement ? node.parentElement.closest(BLOCKS) : null;
-      if (prevBlock !== null && block !== prevBlock && !lastSpace) {
-        chars.push(' ');
-        map.push(null);
-        lastSpace = true;
-      }
-      prevBlock = block;
-      const s = node.nodeValue;
-      for (let i = 0; i < s.length; i++) {
-        if (/\s/.test(s[i])) {
-          if (lastSpace) continue;
-          chars.push(' ');
-          lastSpace = true;
-        } else {
-          chars.push(s[i]);
-          lastSpace = false;
+      let i = 0;
+      for (const ch of node.nodeValue) { // by code point: a surrogate pair is one character of the page
+        const end = i + ch.length;
+        for (const unit of squash(ch).split('')) {
+          chars.push(unit);
+          map.push({ node, i, end });
         }
-        map.push({ node, i });
+        i = end;
       }
     }
     return { text: chars.join(''), map };
@@ -426,24 +417,35 @@
 
   // Wraps the first occurrence of `text` in <mark> elements (one per text node it crosses). Returns the first mark or null.
   function markText(root, text, note) {
-    const needle = text.replace(/\s+/g, ' ').trim();
+    const needle = squash(text);
     if (!needle) return null;
     const { text: haystack, map } = indexText(root);
     const at = haystack.indexOf(needle);
     if (at < 0) return null;
-    const spans = new Map(); // text node -> [first, last] offsets
+    const spans = new Map(); // text node -> [start, end] offsets
     for (let k = at; k < at + needle.length; k++) {
       const m = map[k];
-      if (!m) continue;
       const span = spans.get(m.node);
-      if (span) span[1] = m.i;
-      else spans.set(m.node, [m.i, m.i]);
+      if (span) span[1] = m.end;
+      else spans.set(m.node, [m.i, m.end]);
     }
     let first = null;
     for (const [node, [lo, hi]] of spans) {
+      // A <mark> inside a formula would break its layout, so a formula the passage touches is marked as a whole.
+      const formula = node.parentElement && node.parentElement.closest('math');
+      if (formula) {
+        if (formula.parentElement.tagName !== 'MARK') {
+          const mark = document.createElement('mark');
+          if (note) mark.title = note;
+          formula.replaceWith(mark);
+          mark.append(formula);
+          first = first || mark;
+        }
+        continue;
+      }
       const range = document.createRange();
       range.setStart(node, lo);
-      range.setEnd(node, hi + 1);
+      range.setEnd(node, hi);
       const mark = document.createElement('mark');
       if (note) mark.title = note;
       range.surroundContents(mark);

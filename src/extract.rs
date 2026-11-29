@@ -2,7 +2,13 @@
 
 use std::fmt::Display;
 
+use htmd::{
+    Element,
+    element_handler::{HandlerResult, Handlers},
+};
 use serde_json::{Value, json};
+
+use crate::math;
 
 /// Why a page could not be turned into an article.
 #[derive(Debug, thiserror::Error)]
@@ -69,11 +75,14 @@ async fn via_firecrawl(client: &reqwest::Client, url: &str, key: &str) -> Result
 
 /// Pure: HTML page -> main article as Markdown (`html` is left `None`).
 pub fn html_to_article(html: &str, url: &str) -> Result<Extracted> {
-    let mut readability = dom_smoothie::Readability::new(html, Some(url), None).map_err(err)?;
+    // Formulas leave the page first (as placeholders) and come back as `$tex$` once the Markdown is made: see src/math.rs.
+    let document = dom_query::Document::from(html);
+    let formulas = math::lift(&document, html);
+    let mut readability = dom_smoothie::Readability::with_document(document, Some(url), None).map_err(err)?;
     let article = readability.parse().map_err(|e| err(format!("Readability could not find an article: {e}")))?;
-    // Images cost tokens and carry no text for the agent.
-    let converter = htmd::HtmlToMarkdown::builder().skip_tags(vec!["img", "picture", "figure", "script", "style"]).build();
-    let markdown = strip_empty_links(&converter.convert(&article.content).map_err(err)?).trim().to_string();
+    let converter = htmd::HtmlToMarkdown::builder().skip_tags(vec!["script", "style"]).add_handler(vec!["img"], picture).build();
+    let markdown = strip_empty_links(&converter.convert(&article.content).map_err(err)?);
+    let markdown = math::restore(&markdown, &formulas).trim().to_string();
     if markdown.is_empty() {
         return Err(err("Readability found no article text"));
     }
@@ -81,7 +90,17 @@ pub fn html_to_article(html: &str, url: &str) -> Result<Extracted> {
     Ok(Extracted { title, markdown, via: Via::Readability, html: None })
 }
 
-/// Links whose only content was an image become `[](url)` once images are skipped; drop them.
+/// A picture of the article stays, as a Markdown image the reader loads from its site (Readability has made the
+/// address absolute). Left out: one with no http(s) address, such as an inline `data:` placeholder, which would only
+/// fill the text with its bytes, and a 1 pixel tracker.
+fn picture(handlers: &dyn Handlers, element: Element) -> Option<HandlerResult> {
+    let attr = |name: &str| element.attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.trim().to_ascii_lowercase());
+    let loadable = attr("src").is_some_and(|src| src.starts_with("http://") || src.starts_with("https://"));
+    let tracker = ["width", "height"].iter().any(|side| attr(side).is_some_and(|px| px == "0" || px == "1"));
+    if loadable && !tracker { handlers.fallback(element) } else { None }
+}
+
+/// Links whose only content was a picture that was left out become `[](url)`; drop them.
 pub(crate) fn strip_empty_links(markdown: &str) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
