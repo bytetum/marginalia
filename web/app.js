@@ -1654,7 +1654,9 @@
       if (!kbFrame) {
         kbFrame = h('iframe', { title: 'kb', src: want, allow: 'clipboard-read; clipboard-write; fullscreen' });
         kbBody.append(kbFrame);
-      } else if (want !== kbSrc) {
+      } else if (url || want !== kbSrc) {
+        // An explicit url ("Show in kb") always navigates: the person may have clicked elsewhere inside kb since,
+        // and kbSrc only records what we last asked for, not where the frame is now.
         kbFrame.src = want;
       }
       kbSrc = want;
