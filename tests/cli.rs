@@ -87,3 +87,25 @@ fn socket_and_bind_together_are_refused() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not both"), "{out:?}");
 }
+
+/// A `--kb-url` that cannot be framed stops `serve` before it listens, naming the setting.
+#[test]
+fn serve_refuses_a_bad_kb_url() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (args, env) in [(vec!["--kb-url", "ftp://kb.example"], None), (vec![], Some("https://kb.example/?x=1"))] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_marginalia"));
+        cmd.current_dir(dir.path())
+            .env_clear()
+            .env("MARGINALIA_DATA", dir.path().join("data"))
+            .args(["serve", "--bind", "127.0.0.1:0"])
+            .args(&args);
+        if let Some(url) = env {
+            cmd.env("MARGINALIA_KB_URL", url);
+        }
+        let out = cmd.output().expect("run marginalia");
+        assert!(!out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--kb-url") && stderr.contains("kb URL"), "{stderr}");
+        assert!(!stderr.contains("listening"), "{stderr}");
+    }
+}

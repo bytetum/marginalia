@@ -58,6 +58,7 @@ Environment variables, or a `.env` file in the current directory (real variables
 | `MARGINALIA_TOKEN` (`serve --token`) | none | bearer token for REST and `/mcp`; unset means no auth |
 | `MARGINALIA_TOKEN_FILE` | none | path of a file holding the token (trailing newline dropped); not together with `MARGINALIA_TOKEN` |
 | `MARGINALIA_TAILSCALE_LOGINS` (`serve --tailscale-login`, repeatable) | none | comma-separated Tailscale logins (e.g. `bytetum@github`) whose devices need no token; honoured on a Unix socket only |
+| `MARGINALIA_KB_URL` (`serve --kb-url`) | none | kb page (`kb ui`) shown in a panel beside the reader, e.g. `https://kb.example.ts.net`; empty means no panel, an invalid URL stops the start (see Web page) |
 | `MARGINALIA_URL` | none | full base URL of the server (e.g. `https://marginalia-bytetum.taild98079.ts.net`); read by the deploy scripts (`marginalia-backup.sh`, `marginalia-kb-sync.py`), wins over `MARGINALIA_BIND` there. The server itself ignores it |
 | `LLM_BASE_URL` | `https://api.deepseek.com` | OpenAI-compatible chat API |
 | `LLM_MODEL` | `deepseek-chat` | model name sent to that API |
@@ -118,7 +119,7 @@ Errors are `{"error": "..."}`: 400 invalid input, 401 auth, 404 not found, 502 u
 | `GET /syntheses` | `kind` (analysis or brief), `limit` (20) | syntheses, newest first |
 | `GET /syntheses/{id}` | | one synthesis |
 | `GET /syntheses/{id}/html` | | the synthesis body as sanitised HTML |
-| `GET /me` | | `{"auth": "token" \| "tailscale" \| "none", "login": string or null}`: how this request was authorised |
+| `GET /me` | | `{"auth": "token" \| "tailscale" \| "none", "login": string or null, "kb_url": string or null}`: how this request was authorised, and the kb panel's URL (see Web page) |
 | `GET /save` | `url`, `token` (query only here; not needed with a trusted Tailscale login) | saves the page, then 303 to `/#/a/<id>` (see Quick save) |
 | `GET /export` | | whole-library snapshot `{version, exported_at, articles, highlights, syntheses, progress}` (see Backup & restore) |
 
@@ -174,7 +175,7 @@ curl -H "Authorization: Bearer $MARGINALIA_TOKEN" -H "Content-Type: application/
 
 `http://<bind>/` serves a small page from the same server: library (save box, search, article list), reader
 (highlights marked in the text; select text and tap Highlight, with an optional note), and syntheses. Plain JS and CSS
-embedded from `web/`, no build step, nothing loaded from other hosts. On first visit it asks `GET /me` without a token: if the
+embedded from `web/`, no build step, nothing loaded from other hosts (but kb, in the kb panel, if you set one). On first visit it asks `GET /me` without a token: if the
 server recognises the device (see Tailscale login) it opens straight away and sends no `Authorization` header; otherwise it
 asks for the token and keeps it in the browser's localStorage. A 401 sends you back to that prompt. There is no HTTPS, so there is no service worker or
 PWA install: use it as a normal page (on a phone, "Add to Home Screen" gives a plain shortcut).
@@ -194,6 +195,25 @@ Content-Security-Policy that allows only the page's own script (`script-src 'sel
 an EPUB cannot run). Styles, images and fonts are opened up (inline and `blob:` styles, `data:`/`blob:`/http(s) images)
 because the reader renders each book section in a `blob:` iframe that inherits the policy. The desktop/mobile app's
 `tauri.conf.json` must carry the same policy.
+
+### kb panel
+
+With `serve --kb-url <url>` (or `MARGINALIA_KB_URL`) the page shows your kb (the knowledge-base web app) in a panel
+beside the reader, framed the way the bb IDE frames kb beside a thread: a toolbar button opens and closes it, it is a
+resizable side panel on a wide screen and a full-screen overlay on a phone. The URL must be http(s) with a host name or
+IPv4 address (a CSP cannot name an IPv6 address), and no query, fragment or credentials; a path is kept, so kb may sit
+behind a prefix. An invalid URL stops `serve` with an error.
+
+Framing needs both sides to agree:
+
+- Marginalia adds kb's origin to the static files' `frame-src` (`'self' blob: <kb origin>`), and reports the URL to the
+  signed-in page as `kb_url` in `GET /me` (null when unset).
+- kb sends `frame-ancestors`, so it must be started with Marginalia's origin, the one in the browser's address bar:
+  `kb ui --embed-origin https://marginalia-bytetum.taild98079.ts.net`. Without it the panel stays blank.
+
+"Show in kb" in an article's header (shown once the article has a highlight) opens the panel at the node
+`mg-a-<article id>`, which the kb sync creates (see Highlights in kb), at most 15 minutes after the first highlight.
+The panel is browser-only: the Tauri app hides it, because its `tauri://` origin is not one kb lets frame it.
 
 ## App (Android, iOS, macOS, Windows, Linux)
 

@@ -101,11 +101,64 @@ struct SaveState {
     auth: AuthState,
 }
 
+/// Settings of the web page that are not about access.
+#[derive(Clone, Debug, Default)]
+pub struct Web {
+    /// The kb page shown in the panel beside the reader (see [`KbLink`]); `None` hides the panel.
+    pub kb: Option<KbLink>,
+}
+
+/// The kb page the web page frames beside the reader, as `kb ui` frames itself for bb: kb must name this server's
+/// origin in its `--embed-origin`, and this server names kb's origin in its `frame-src`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KbLink {
+    /// Where the panel opens, without a trailing slash (`https://kb.example.ts.net`).
+    pub url: String,
+    /// `scheme://host[:port]` of `url`, for the CSP.
+    pub origin: String,
+}
+
+impl KbLink {
+    /// An http(s) URL with a host and no query, fragment or credentials. A path is kept (kb behind a prefix). Scheme
+    /// and host come back lower-cased and a default port is dropped, as `Url` normalises them.
+    ///
+    /// The host must also be valid in a CSP source expression, which allows only letters, digits, `-` and `.`: the URL
+    /// standard lets a domain contain `;`, `'` or `*`, which would end or widen the `frame-src` directive, and CSP has
+    /// no syntax for an IPv6 address, so a browser would silently refuse to frame kb at `http://[::1]:…`.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let parsed = reqwest::Url::parse(url.trim()).map_err(|e| format!("kb URL {url:?}: {e}"))?;
+        let Some(host) = parsed.host_str().filter(|_| matches!(parsed.scheme(), "http" | "https")) else {
+            return Err(format!("kb URL {url:?}: needs http:// or https:// and a host"));
+        };
+        if parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(format!("kb URL {url:?}: no query, fragment or credentials"));
+        }
+        if host.starts_with('[') {
+            return Err(format!("kb URL {url:?}: a CSP cannot name an IPv6 address; use a host name"));
+        }
+        if !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+            return Err(format!("kb URL {url:?}: the host may only contain letters, digits, '-' and '.'"));
+        }
+        let origin = parsed.origin().ascii_serialization();
+        Ok(Self { url: parsed.as_str().trim_end_matches('/').to_string(), origin })
+    }
+}
+
 /// REST routes, the web files, and the MCP endpoint at `/mcp`. With a token set, everything except `GET /health`,
 /// the static web files and `GET /save` (which checks `?token=` itself) needs `Authorization: Bearer <token>` or a
 /// trusted `Tailscale-User-Login` (see `Auth`). CORS is open to the app's own origins only (see `APP_ORIGINS`).
 pub fn router(app: Arc<App>, auth: Auth) -> Router {
+    router_with(app, auth, Web::default())
+}
+
+/// [`router`] with the web page's settings.
+pub fn router_with(app: Arc<App>, auth: Auth, web: Web) -> Router {
     let auth = AuthState::from(auth);
+    let web = Arc::new(WebState::new(web));
     let save =
         Router::new().route("/save", get(save_link)).with_state(SaveState { app: app.clone(), auth: auth.clone() });
     Router::new()
@@ -133,6 +186,7 @@ pub fn router(app: Arc<App>, auth: Auth) -> Router {
         .merge(save)
         .nest_service("/mcp", mcp::http_service(app))
         .layer(middleware::from_fn_with_state(auth, require_auth))
+        .layer(Extension(web))
         // Outermost, so a preflight (which carries no Authorization header) is answered before the token check.
         .layer(cors())
 }
@@ -284,12 +338,17 @@ async fn health(State(app): Shared) -> Json<Health> {
 }
 
 /// Who the caller is, so a client can tell whether it is already signed in without sending a token.
-async fn me(Extension(granted): Extension<Granted>) -> Json<serde_json::Value> {
-    Json(match granted {
-        Granted::Open => json!({ "auth": "none", "login": null }),
-        Granted::Token => json!({ "auth": "token", "login": null }),
-        Granted::Tailscale(login) => json!({ "auth": "tailscale", "login": login }),
-    })
+/// Also the web page's settings that need a signed-in caller: `kb_url`, the kb page for the panel (or null).
+async fn me(
+    Extension(granted): Extension<Granted>,
+    Extension(web): Extension<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let (auth, login) = match granted {
+        Granted::Open => ("none", None),
+        Granted::Token => ("token", None),
+        Granted::Tailscale(login) => ("tailscale", Some(login)),
+    };
+    Json(json!({ "auth": auth, "login": login, "kb_url": web.kb_url }))
 }
 
 #[derive(Deserialize)]
@@ -529,18 +588,40 @@ fn content_type(path: &str) -> &'static str {
 /// styles, images and fonts are opened up because books carry their own. Images may come from anywhere because
 /// articles link them. `frame-ancestors` is `'self'`, not `'none'`: WebKit enforces the inherited policy on those
 /// `blob:` sections too, so `'none'` stops Safari from showing any page of a book.
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' blob:; \
-                   img-src 'self' data: blob: http: https:; font-src 'self' data: blob:; frame-src 'self' blob:; \
-                   connect-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
+/// A configured kb page (see [`KbLink`]) is the one other origin allowed in `frame-src`.
+fn csp(kb: Option<&KbLink>) -> String {
+    let kb = kb.map(|kb| format!(" {}", kb.origin)).unwrap_or_default();
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' blob:; \
+         img-src 'self' data: blob: http: https:; font-src 'self' data: blob:; frame-src 'self' blob:{kb}; \
+         connect-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
+    )
+}
 
-fn static_file(content_type: &'static str, body: &'static [u8]) -> Response {
+/// [`Web`] as the handlers use it, built once per router.
+struct WebState {
+    csp: header::HeaderValue,
+    kb_url: Option<String>,
+}
+
+impl WebState {
+    /// `KbLink::parse` admits only header-safe ASCII, so the CSP header cannot fail to build; a hand-made `KbLink`
+    /// that breaks it loses the kb origin (the panel stays blank) rather than the page.
+    fn new(web: Web) -> Self {
+        let csp = header::HeaderValue::from_str(&csp(web.kb.as_ref()))
+            .unwrap_or_else(|_| header::HeaderValue::from_str(&csp(None)).expect("the default CSP is ASCII"));
+        Self { csp, kb_url: web.kb.map(|kb| kb.url) }
+    }
+}
+
+fn static_file(content_type: &'static str, body: &'static [u8], csp: header::HeaderValue) -> Response {
     (
         [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-cache"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-            (header::CONTENT_SECURITY_POLICY, CSP),
+            (header::CONTENT_TYPE, header::HeaderValue::from_static(content_type)),
+            (header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache")),
+            (header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff")),
+            (header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer")),
+            (header::CONTENT_SECURITY_POLICY, csp),
         ],
         body,
     )
@@ -548,9 +629,9 @@ fn static_file(content_type: &'static str, body: &'static [u8]) -> Response {
 }
 
 /// Everything no route matched: a file from `web/` on GET, else 404.
-async fn static_files(req: Request) -> Response {
+async fn static_files(Extension(web): Extension<Arc<WebState>>, req: Request) -> Response {
     match (req.method(), static_asset(req.uri().path())) {
-        (&Method::GET, Some((content_type, body))) => static_file(content_type, body),
+        (&Method::GET, Some((content_type, body))) => static_file(content_type, body, web.csp.clone()),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -660,4 +741,60 @@ fn save_page(status: StatusCode, message: &str) -> Response {
     let mut res = (status, Html(body)).into_response();
     no_store(&mut res);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(url: &str, origin: &str) -> KbLink {
+        KbLink { url: url.into(), origin: origin.into() }
+    }
+
+    #[test]
+    fn kb_link_accepts_and_normalises_http_urls() {
+        assert_eq!(KbLink::parse("https://kb.example.ts.net"), Ok(link("https://kb.example.ts.net", "https://kb.example.ts.net")));
+        assert_eq!(KbLink::parse(" https://kb.example.ts.net/ "), Ok(link("https://kb.example.ts.net", "https://kb.example.ts.net")));
+        // Scheme and host are lower-cased, a default port dropped, another port kept in both.
+        assert_eq!(KbLink::parse("HTTPS://KB.Example:443/"), Ok(link("https://kb.example", "https://kb.example")));
+        assert_eq!(KbLink::parse("http://127.0.0.1:4317"), Ok(link("http://127.0.0.1:4317", "http://127.0.0.1:4317")));
+        // A path prefix stays in the URL (trailing slash trimmed) but not in the origin.
+        assert_eq!(KbLink::parse("http://host:8080/kb/"), Ok(link("http://host:8080/kb", "http://host:8080")));
+        assert_eq!(KbLink::parse("http://localhost:4317"), Ok(link("http://localhost:4317", "http://localhost:4317")));
+    }
+
+    #[test]
+    fn kb_link_refuses_what_cannot_be_framed_or_named_in_a_csp() {
+        for (url, why) in [
+            ("ftp://kb.example", "http"),
+            ("file:///home/kb", "http"),
+            ("mailto:me@kb.example", "http"),
+            ("https://", "kb URL"),
+            ("kb.example", "kb URL"),
+            ("not a url", "kb URL"),
+            ("https://kb.example/?token=1", "query"),
+            ("https://kb.example/?", "query"),
+            ("https://kb.example/#node", "fragment"),
+            ("https://me:pw@kb.example", "credentials"),
+            ("https://me@kb.example", "credentials"),
+            ("http://[::1]:4317", "IPv6"),
+            ("http://a;script-src*/", "letters, digits"),
+            ("http://a'b/", "letters, digits"),
+        ] {
+            let err = KbLink::parse(url).expect_err(url);
+            assert!(err.contains(why), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_csp_frames_only_the_kb_origin_besides_self_and_blob() {
+        assert!(csp(None).contains("frame-src 'self' blob:;"), "{}", csp(None));
+        let kb = KbLink::parse("https://kb.example.ts.net/prefix").expect("kb");
+        let with = csp(Some(&kb));
+        assert!(with.contains("frame-src 'self' blob: https://kb.example.ts.net;"), "{with}");
+        assert_eq!(with.replace(" https://kb.example.ts.net", ""), csp(None));
+        // A hand-made link the header cannot carry falls back to the policy without it.
+        let bad = WebState::new(Web { kb: Some(link("https://kb", "https://kb\n")) });
+        assert_eq!(bad.csp, csp(None));
+    }
 }
