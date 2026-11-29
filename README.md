@@ -186,7 +186,9 @@ makes from the TeX (`src/math.rs`, `pulldown-latex`): no script, and no markup t
 saved, its formulas are found in whichever form the page carries them: raw TeX for MathJax or KaTeX (`$..$`, `\(..\)`,
 `$$..$$`, `\[..\]`), an image of the formula with the TeX in its `alt`, `<math>` with a TeX annotation, or
 `<script type="math/tex">`. A dollar sign that is not maths is stored as `\$`. An article saved before this keeps its
-old text until its URL is saved again.
+old text until its URL is saved again. The pictures of a saved page stay as Markdown images (`![alt](https://...)`)
+and the reader loads them from their own site, without a referrer; an inline `data:` image and a 1 pixel tracker are
+left out. A book's text carries no pictures (the book reader shows them from the EPUB).
 The static files (anything under `web/`, embedded in the binary and served publicly at its path, GET only) ship a
 Content-Security-Policy that allows only the page's own script (`script-src 'self'`: no inline script, no `blob:`, so script inside
 an EPUB cannot run). Styles, images and fonts are opened up (inline and `blob:` styles, `data:`/`blob:`/http(s) images)

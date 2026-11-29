@@ -126,7 +126,8 @@ fn sodium_html() -> String {
     format!(
         "<html><head><title>Sodium cells | Site</title></head><body>
          <nav><a href=\"/\">Home</a><a href=\"/about\">About</a></nav>
-         <article><h1>Sodium cells</h1><a href=\"/hero\"><img src=\"/hero.png\" alt=\"hero\"></a>{paragraphs}</article>
+         <article><h1>Sodium cells</h1><a href=\"/hero\"><img src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\" alt=\"hero\"></a>{paragraphs}
+         <p>The cell, cut open: <img src=\"/img/cell.png\" alt=\"cross section\"><img src=\"https://t.test/p.gif\" width=\"1\" height=\"1\"></p></article>
          <footer>Subscribe to our newsletter</footer></body></html>"
     )
 }
@@ -137,8 +138,9 @@ fn readability_extracts_article_and_drops_page_chrome() {
     assert_eq!(got.via, Via::Readability);
     assert!(got.markdown.contains("sodium-ion cells"));
     assert!(!got.markdown.contains("Subscribe to our newsletter"));
-    assert!(!got.markdown.contains("hero.png"), "images are dropped");
-    assert!(!got.markdown.contains("[]("), "links left empty by dropped images are removed");
+    assert!(got.markdown.contains("![cross section](https://x.test/img/cell.png)"), "pictures stay, with an absolute address: {}", got.markdown);
+    assert!(!got.markdown.contains("data:image") && !got.markdown.contains("p.gif"), "inline placeholders and trackers are left out");
+    assert!(!got.markdown.contains("[]("), "links left empty by a picture that was left out are removed");
 }
 
 #[test]

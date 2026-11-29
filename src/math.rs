@@ -2,8 +2,9 @@
 //! exactly as the author wrote it. Two halves:
 //!
 //! - Extraction. [`lift`] finds the formulas of a fetched page and swaps each for a placeholder before Readability and
-//!   the Markdown converter run, because the converter escapes every backslash and underscore it meets and drops all
-//!   images. [`restore`] puts the formulas back into the Markdown. A page carries its maths in one of these forms:
+//!   the Markdown converter run, because the converter escapes every backslash and underscore it meets and would
+//!   keep an equation image as a picture. [`restore`] puts the formulas back into the Markdown. A page carries its
+//!   maths in one of these forms:
 //!   - raw TeX in the text for MathJax or KaTeX to typeset in the browser: `$..$`, `\(..\)`, `$$..$$`, `\[..\]` and
 //!     bare `\begin{align}..\end{align}`. Only looked for on a page that loads MathJax or KaTeX;
 //!   - an image of the formula with the TeX in its `alt` (WordPress LaTeX plugins);
