@@ -172,6 +172,8 @@ ul.highlights .note { margin-top: .25rem; font-size: .95rem; color: var(--muted)
   box-shadow: 0 4px 16px rgba(0, 0, 0, .25);
 }
 #hl-pop[hidden] { display: none; }
+/* The copy of a selection that passageOf reads its text from (web/app.js): laid out, so it has line breaks, but off the page. */
+.hl-measure { position: fixed; left: -200vw; top: 0; width: 40rem; pointer-events: none; }
 #hl-pop input { width: min(60vw, 28ch); }
 #hl-pop form.row { margin: 0; }
 ul.highlights button.link { margin: 0; padding: 0; min-height: 44px; font-size: .9rem; }

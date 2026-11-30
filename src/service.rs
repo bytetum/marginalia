@@ -159,7 +159,8 @@ impl App {
         self.add_highlight_at(article_id, text, note, None, None).await
     }
 
-    /// Like `add_highlight`, for a passage in a book: `anchor` is its EPUB CFI and `location` a chapter label.
+    /// Like `add_highlight`, with where the passage is. In a book `anchor` is its EPUB CFI and `location` a chapter
+    /// label; in a web article `anchor` is the page text around it, which only the web page writes and reads.
     pub async fn add_highlight_at(
         &self,
         article_id: &str,
