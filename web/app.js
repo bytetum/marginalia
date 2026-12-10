@@ -392,16 +392,37 @@
   // ---------- reader ----------
 
   // What a passage is compared by: no whitespace, and Unicode's NFKC form. A selection has line breaks between
-  // paragraphs and, across a formula, between its symbols, which it also gives as the styled letters on screen (𝑥 for
-  // the x in the page's text), so only this form of a highlight's text is found again in the page.
+  // paragraphs, and a highlight stored before formulas were kept as TeX has them between a formula's symbols, which
+  // it gives as the styled letters on screen (𝑥 for the x in the page's text).
   const squash = (s) => s.normalize('NFKC').replace(/\s+/g, '');
 
-  // The squashed text of `root`, plus for each of its characters the text node and offsets it came from.
-  function indexText(root) {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  // A formula as a passage holds it: the Markdown's own text for it. The server puts the TeX on the <math> element
+  // (src/render.rs); null for a formula without it.
+  function texOf(math) {
+    const tex = math.getAttribute('data-tex');
+    if (tex == null) return null;
+    return math.getAttribute('display') === 'block' ? '$$' + tex + '$$' : '$' + tex + '$';
+  }
+
+  // The squashed text of `root`, plus for each of its characters where it came from: a text node and offsets, or
+  // (with `asTex`) the formula whose TeX it belongs to. Without `asTex` a formula is the text of its symbols, which
+  // is how a highlight was stored before formulas were kept as TeX.
+  function indexText(root, asTex) {
+    const inFormula = (node) => node.parentElement.closest('math[data-tex]');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: (node) => {
+      if (node.nodeType === 1) return asTex && node.localName === 'math' && texOf(node) != null ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      return asTex && inFormula(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    } });
     const chars = [];
     const map = [];
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeType === 1) {
+        for (const unit of squash(texOf(node)).split('')) {
+          chars.push(unit);
+          map.push({ math: node });
+        }
+        continue;
+      }
       let i = 0;
       for (const ch of node.nodeValue) { // by code point: a surrogate pair is one character of the page
         const end = i + ch.length;
@@ -415,43 +436,141 @@
     return { text: chars.join(''), map };
   }
 
-  // Wraps the first occurrence of `text` in <mark> elements (one per text node it crosses). Returns the first mark or null.
-  function markText(root, text, note) {
+  // How much page text a highlight keeps on each side of its passage, to tell that place from the same words elsewhere.
+  const CONTEXT = 32;
+
+  // A web highlight's anchor: the squashed page text right before and right after its passage, as JSON. (A book
+  // highlight's anchor is an EPUB CFI instead.) Null for a highlight without one: made by an agent, or an old one.
+  function contextOf(anchor) {
+    if (!anchor || anchor[0] !== '{') return null;
+    try {
+      const c = JSON.parse(anchor);
+      return c && typeof c.before === 'string' && typeof c.after === 'string' ? c : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Where `needle` is in `haystack`: of its occurrences, the one whose surroundings agree most with `context`
+  // (the first one when there is no context, or when none agrees more than another). -1 when it is not there.
+  function findPassage(haystack, needle, context) {
+    let best = -1;
+    let bestScore = -1;
+    for (let at = haystack.indexOf(needle); at >= 0; at = haystack.indexOf(needle, at + 1)) {
+      if (!context) return at;
+      const before = context.before;
+      const after = context.after;
+      let score = 0;
+      for (let k = 1; k <= before.length && at - k >= 0 && haystack[at - k] === before[before.length - k]; k++) score++;
+      const end = at + needle.length;
+      for (let k = 0; k < after.length && haystack[end + k] === after[k]; k++) score++;
+      if (score > bestScore) { best = at; bestScore = score; }
+    }
+    return best;
+  }
+
+  // Wraps the passage `text` in <mark> elements (one per text node it crosses; a formula it touches is marked as a
+  // whole). `anchor` says which occurrence when the page has the words more than once. Returns the first mark or null.
+  function markText(root, text, note, anchor) {
     const needle = squash(text);
     if (!needle) return null;
-    const { text: haystack, map } = indexText(root);
-    const at = haystack.indexOf(needle);
+    let index = indexText(root, true);
+    let at = findPassage(index.text, needle, contextOf(anchor));
+    if (at < 0) { // a highlight from before formulas were kept as TeX has the formula's symbols instead
+      index = indexText(root, false);
+      at = index.text.indexOf(needle);
+    }
     if (at < 0) return null;
-    const spans = new Map(); // text node -> [start, end] offsets
+    const targets = new Map(); // text node -> [start, end] offsets, or formula -> null, in page order
     for (let k = at; k < at + needle.length; k++) {
-      const m = map[k];
-      const span = spans.get(m.node);
+      const m = index.map[k];
+      // A <mark> inside a formula would break its layout, so a formula the passage touches is marked as a whole.
+      const formula = m.math || m.node.parentElement.closest('math');
+      if (formula) { targets.set(formula, null); continue; }
+      const span = targets.get(m.node);
       if (span) span[1] = m.end;
-      else spans.set(m.node, [m.i, m.end]);
+      else targets.set(m.node, [m.i, m.end]);
     }
     let first = null;
-    for (const [node, [lo, hi]] of spans) {
-      // A <mark> inside a formula would break its layout, so a formula the passage touches is marked as a whole.
-      const formula = node.parentElement && node.parentElement.closest('math');
-      if (formula) {
-        if (formula.parentElement.tagName !== 'MARK') {
-          const mark = document.createElement('mark');
-          if (note) mark.title = note;
-          formula.replaceWith(mark);
-          mark.append(formula);
-          first = first || mark;
-        }
-        continue;
-      }
-      const range = document.createRange();
-      range.setStart(node, lo);
-      range.setEnd(node, hi);
+    for (const [node, span] of targets) {
       const mark = document.createElement('mark');
       if (note) mark.title = note;
-      range.surroundContents(mark);
+      if (span) {
+        const range = document.createRange();
+        range.setStart(node, span[0]);
+        range.setEnd(node, span[1]);
+        range.surroundContents(mark);
+      } else if (node.parentElement.tagName !== 'MARK') {
+        node.replaceWith(mark);
+        mark.append(node);
+      } else {
+        continue;
+      }
       first = first || mark;
     }
     return first;
+  }
+
+  // The passage `range` covers in the article `body`, as a highlight stores it: its text, and the anchor that tells
+  // its place from the same words elsewhere on the page. Across a formula the browser's selection gives each symbol
+  // on a line of its own, so there the text is read from a copy in which every formula is its TeX (`$tex$`, as in the
+  // Markdown); a selection that starts or ends inside a formula takes the whole formula.
+  function passageOf(body, range, selected) {
+    const r = range.cloneRange();
+    const formulaAt = (node) => { const el = node.nodeType === 1 ? node : node.parentElement; return el && el.closest('math'); };
+    const head = formulaAt(r.startContainer);
+    if (head) r.setStartBefore(head);
+    const tail = formulaAt(r.endContainer);
+    if (tail) r.setEndAfter(tail);
+
+    let text = selected;
+    if ([...body.querySelectorAll('math[data-tex]')].some((m) => r.intersectsNode(m))) {
+      const copy = h('div', { class: 'article hl-measure', 'aria-hidden': 'true' });
+      copy.append(r.cloneContents());
+      for (const m of copy.querySelectorAll('math[data-tex]')) m.replaceWith(texOf(m));
+      document.body.append(copy); // innerText needs it rendered: that is what puts line breaks between paragraphs
+      text = copy.innerText;
+      copy.remove();
+    }
+    text = text.trim();
+
+    // The passage's characters in the page index: from the first one not before the range to the last one inside it.
+    const { text: page, map } = indexText(body, true);
+    const point = (m, atEnd) => (m.math
+      ? [m.math.parentNode, Array.prototype.indexOf.call(m.math.parentNode.childNodes, m.math) + (atEnd ? 1 : 0)]
+      : [m.node, atEnd ? m.end : m.i]);
+    const firstWhere = (test) => { // map is in page order, so both tests are false, then true
+      let lo = 0;
+      let hi = map.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (test(map[mid])) hi = mid; else lo = mid + 1;
+      }
+      return lo;
+    };
+    const from = firstWhere((m) => r.comparePoint(...point(m, false)) >= 0);
+    const to = firstWhere((m) => r.comparePoint(...point(m, true)) > 0);
+    const anchor = to > from
+      ? JSON.stringify({ before: page.slice(Math.max(0, from - CONTEXT), from), after: page.slice(to, to + CONTEXT) })
+      : null;
+    return { text, anchor };
+  }
+
+  // A highlight's text for the list under the article: each `$tex$` in it drawn as the page draws that formula.
+  function quoteNodes(text, body) {
+    const drawn = new Map();
+    for (const m of body.querySelectorAll('math[data-tex]')) if (!drawn.has(texOf(m))) drawn.set(texOf(m), m);
+    if (!drawn.size) return [text];
+    const out = [];
+    let last = 0;
+    for (const hit of text.matchAll(/\$\$[^$]+\$\$|\$[^$]+\$/g)) {
+      const formula = drawn.get(hit[0]);
+      if (!formula) continue;
+      out.push(text.slice(last, hit.index), formula.cloneNode(true));
+      last = hit.index + hit[0].length;
+    }
+    out.push(text.slice(last));
+    return out;
   }
 
   // Extracted pages often open with their own title as a heading; the page header already shows it.
@@ -484,10 +603,12 @@
       link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, host(link) || 'Original') : article.url,
       ' · ' + article.words + ' words · saved ' + fmtDate(article.saved_at));
 
-    const items = highlights.map((hl) => {
-      const mark = markText(body, hl.text, hl.note);
+    // Read before the marks go in: a <mark> around a formula would come along with its copy.
+    const quotes = highlights.map((hl) => quoteNodes(hl.text, body));
+    const items = highlights.map((hl, n) => {
+      const mark = markText(body, hl.text, hl.note, hl.anchor);
       return h('li', null,
-        h('div', { class: 'quote' }, hl.text),
+        h('div', { class: 'quote' }, ...quotes[n]),
         hl.note ? h('div', { class: 'note' }, hl.note) : null,
         mark
           ? h('button', { type: 'button', class: 'link', onclick: () => mark.scrollIntoView({ block: 'center', behavior: 'smooth' }) }, 'Show in text')
@@ -517,6 +638,7 @@
   document.body.append(pop);
   const touchUi = window.matchMedia('(pointer: coarse)');
   let pending = ''; // the selected text, kept because tapping the button may clear the selection
+  let pendingAnchor = null; // where on the page that text is (passageOf); web articles only
   let popBusy = false; // true while the note form is open; selection changes are ignored
   let popHoldUntil = 0; // a tap on the popover can clear the selection before its click lands; ignore that for a moment
   let mouseDown = false;
@@ -527,6 +649,7 @@
     pop.hidden = true;
     pop.replaceChildren();
     pending = '';
+    pendingAnchor = null;
     popBusy = false;
     popRect = null;
   }
@@ -579,7 +702,7 @@
           hidePop();
           return;
         }
-        await api('/articles/' + encodeURIComponent(reader.id) + '/highlights', { json: { text: pending, note: note.value.trim() || null } });
+        await api('/articles/' + encodeURIComponent(reader.id) + '/highlights', { json: { text: pending, note: note.value.trim() || null, anchor: pendingAnchor } });
         const y = window.scrollY;
         hidePop();
         window.getSelection().removeAllRanges();
@@ -602,9 +725,11 @@
     const sel = window.getSelection();
     if (!reader || !sel || sel.rangeCount === 0 || sel.isCollapsed) return hidePop();
     const range = sel.getRangeAt(0);
-    const text = sel.toString().trim();
-    if (!text || !reader.body.contains(range.commonAncestorContainer)) return hidePop();
-    pending = text.slice(0, 5000);
+    if (!sel.toString().trim() || !reader.body.contains(range.commonAncestorContainer)) return hidePop();
+    const passage = passageOf(reader.body, range, sel.toString());
+    if (!passage.text) return hidePop();
+    pending = passage.text.slice(0, 5000);
+    pendingAnchor = passage.anchor;
     showPopButton(range.getBoundingClientRect());
   }
 

@@ -55,9 +55,14 @@ pub fn markdown_to_html(markdown: &str) -> String {
 }
 
 /// A formula as MathML. A display formula sits in a block that scrolls sideways when it is wider than the page.
-/// TeX the converter cannot parse is shown as its source.
+/// TeX the converter cannot parse is shown as its source. The `<math>` element carries the TeX as `data-tex`: the
+/// page reads it to store a highlight that crosses the formula as the Markdown's own text (`$tex$`), since the
+/// browser's selection gives the formula's symbols one per line.
 fn math_html(tex: &str, display: bool) -> String {
-    let inner = math::to_mathml(tex, display).unwrap_or_else(|| format!("<code class=\"tex\">{}</code>", escape_html(tex)));
+    let inner = match math::to_mathml(tex, display) {
+        Some(mathml) => mathml.replacen("<math", &format!("<math data-tex=\"{}\"", escape_html(tex)), 1),
+        None => format!("<code class=\"tex\">{}</code>", escape_html(tex)),
+    };
     if display { format!("<span class=\"math-display\">{inner}</span>") } else { inner }
 }
 
@@ -155,10 +160,18 @@ mod tests {
     #[test]
     fn maths_becomes_mathml() {
         let out = markdown_to_html("Start with $\\text{circumference} = 2 \\pi r$ and\n\n$$\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}$$\n\n- item $x_1$ and *more*");
-        assert!(out.contains("<p>Start with <math display=\"inline\">"), "{out}");
-        assert!(out.contains("<span class=\"math-display\"><math display=\"block\">"), "{out}");
+        assert!(out.contains("<p>Start with <math data-tex=\"\\text{circumference} = 2 \\pi r\" display=\"inline\">"), "{out}");
+        assert!(out.contains("<span class=\"math-display\"><math data-tex=\"\\begin{aligned} a &amp;= b \\\\ c &amp;= d \\end{aligned}\" display=\"block\">"), "{out}");
         assert_eq!(out.matches("<math").count(), 3, "{out}");
-        assert!(!out.contains('$') && !out.contains("\\text") && out.contains("<em>more</em>"), "{out}");
+        assert_eq!(out.matches("\\text").count(), 1, "the TeX is in data-tex only: {out}");
+        assert!(!out.contains('$') && out.contains("<em>more</em>"), "{out}");
+    }
+
+    #[test]
+    fn the_tex_kept_on_a_formula_cannot_leave_its_attribute() {
+        let out = markdown_to_html("See $\\text{\"><img src=x onerror=alert(1)>}$ here");
+        assert!(out.contains("data-tex=\"\\text{&quot;&gt;&lt;img src=x onerror=alert(1)&gt;}\""), "{out}");
+        assert!(!out.contains("<img"), "{out}");
     }
 
     #[test]

@@ -108,7 +108,7 @@ Errors are `{"error": "..."}`: 400 invalid input, 401 auth, 404 not found, 502 u
 | `PUT /articles/{id}/progress` | `{position, fraction}` (`position` is an EPUB CFI; `fraction` is clamped to 0..1) | the saved progress; 404 for an unknown article |
 | `GET /articles/{id}/html` | | the article Markdown as sanitised HTML (a fragment, `text/html`) |
 | `GET /articles/{id}/highlights` | | highlights |
-| `POST /articles/{id}/highlights` | `{text, note?, anchor?, location?}` (`anchor` is an EPUB CFI, `location` a chapter label; books only) | 201, the highlight |
+| `POST /articles/{id}/highlights` | `{text, note?, anchor?, location?}`. `anchor` says where the passage is: in a book an EPUB CFI (with `location`, a chapter label); in a web article the page text around it, as the web page writes it (`{"before", "after"}` as JSON). Without one, the first place the text occurs is marked. A formula in `text` is its Markdown (`$tex$`) | 201, the highlight |
 | `GET /highlights` | | all highlights |
 | `GET /search` | `q`, `limit` (10) | hits with snippets |
 | `POST /chat` | `{session_id?, message}` | `{session_id, reply}` |
@@ -165,7 +165,8 @@ curl -H "Authorization: Bearer $MARGINALIA_TOKEN" -H "Content-Type: application/
 - Limits: 200 MiB upload, at most 512 MiB unpacked and 20,000 entries (zip bombs are refused), 64 MiB per entry. DRM-protected
   EPUBs, fixed-layout/image-only books and non-EPUB formats have no readable text and are rejected with 400.
 - Reading progress (`GET`/`PUT /articles/{id}/progress`) is stored on the server so every device resumes at the same place;
-  highlights in a book carry an `anchor` (EPUB CFI) so the reader can repaint them. Deleting a book removes its highlights
+  highlights in a book carry an `anchor` (EPUB CFI) so the reader can repaint them. (A web article's highlight carries
+  the page text before and after it instead, so the same words elsewhere on the page are not marked in its place.) Deleting a book removes its highlights
   and progress; the blob stays (blobs are immutable and shared).
 - MCP `get_article` returns a book 40,000 characters at a time (`offset`, `max_chars`, answered with `total_chars` and
   `next_offset`); web articles still come back whole.
