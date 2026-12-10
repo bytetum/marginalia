@@ -519,22 +519,71 @@ async fn me_reports_how_the_caller_got_in() {
     assert_eq!(call(&router, "GET", "/me", None, None).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(
         call(&router, "GET", "/me", Some(TOKEN), None).await,
-        (StatusCode::OK, json!({ "auth": "token", "login": null }))
+        (StatusCode::OK, json!({ "auth": "token", "login": null, "kb_url": null }))
     );
     assert_eq!(
         call_with(&router, "GET", "/me", &[(LOGIN, " owner@github ")]).await,
-        (StatusCode::OK, json!({ "auth": "tailscale", "login": "owner@github" }))
+        (StatusCode::OK, json!({ "auth": "tailscale", "login": "owner@github", "kb_url": null }))
     );
     // A valid token wins over a login header.
     let both = [("authorization", "Bearer s3cret"), (LOGIN, "owner@github")];
     assert_eq!(
         call_with(&router, "GET", "/me", &both).await,
-        (StatusCode::OK, json!({ "auth": "token", "login": null }))
+        (StatusCode::OK, json!({ "auth": "token", "login": null, "kb_url": null }))
     );
 
     let (open_app, _dir2) = self::app();
     let open = api::router(open_app, api::Auth::default());
-    assert_eq!(call(&open, "GET", "/me", None, None).await, (StatusCode::OK, json!({ "auth": "none", "login": null })));
+    let me = json!({ "auth": "none", "login": null, "kb_url": null });
+    assert_eq!(call(&open, "GET", "/me", None, None).await, (StatusCode::OK, me));
+}
+
+/// `frame-src` of a static file's CSP, up to the `;` that ends it.
+fn frame_src(headers: &axum::http::HeaderMap) -> String {
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().expect("csp");
+    let start = csp.find("frame-src ").expect("frame-src");
+    csp[start..].split(';').next().expect("directive").to_string()
+}
+
+#[tokio::test]
+async fn a_kb_url_is_framed_by_the_csp_and_reported_by_me() {
+    let (app, _dir) = app();
+    let kb = api::KbLink::parse("https://kb.example.ts.net/").expect("kb url");
+    let router = api::router_with(app, token_auth(), api::Web { kb: Some(kb) });
+
+    // The static files stay public and carry the kb origin, on the page and on every other file alike.
+    for path in ["/", "/app.js", "/vendor/README.txt"] {
+        let (status, headers, _) = raw(&router, "GET", path, &[], vec![]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(frame_src(&headers), "frame-src 'self' blob: https://kb.example.ts.net", "{path}");
+    }
+    // The URL is a setting of the signed-in page: /me still needs the token.
+    assert_eq!(call(&router, "GET", "/me", None, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        call(&router, "GET", "/me", Some(TOKEN), None).await,
+        (StatusCode::OK, json!({ "auth": "token", "login": null, "kb_url": "https://kb.example.ts.net" }))
+    );
+
+    // Open (no token): the same, without auth.
+    let (open_app, _dir2) = self::app();
+    let kb = api::KbLink::parse("http://127.0.0.1:4317/kb/").expect("kb url");
+    let open = api::router_with(open_app, api::Auth::default(), api::Web { kb: Some(kb) });
+    let (_, headers, _) = raw(&open, "GET", "/", &[], vec![]).await;
+    assert_eq!(frame_src(&headers), "frame-src 'self' blob: http://127.0.0.1:4317");
+    let (status, me) = call(&open, "GET", "/me", None, None).await;
+    assert_eq!((status, &me["kb_url"]), (StatusCode::OK, &json!("http://127.0.0.1:4317/kb")));
+}
+
+#[tokio::test]
+async fn without_a_kb_url_nothing_else_is_framed_and_me_says_null() {
+    for auth in [token_auth(), api::Auth::default()] {
+        let (app, _dir) = app();
+        let router = api::router(app, auth);
+        let (_, headers, _) = raw(&router, "GET", "/", &[], vec![]).await;
+        assert_eq!(frame_src(&headers), "frame-src 'self' blob:");
+        let (status, me) = call(&router, "GET", "/me", Some(TOKEN), None).await;
+        assert_eq!((status, &me["kb_url"]), (StatusCode::OK, &Value::Null));
+    }
 }
 
 #[tokio::test]

@@ -43,6 +43,10 @@ enum Command {
         /// --socket: any local account could forge the header over TCP, so there it is ignored (with a warning).
         #[arg(long = "tailscale-login", env = "MARGINALIA_TAILSCALE_LOGINS", value_delimiter = ',')]
         tailscale_logins: Vec<String>,
+        /// A kb page (`kb ui`) to show in a panel beside the reader, e.g. https://kb.example.ts.net. kb must allow this
+        /// server's page to frame it: `kb ui --embed-origin <this server's origin>`.
+        #[arg(long = "kb-url", env = "MARGINALIA_KB_URL")]
+        kb_url: Option<String>,
     },
     /// Serve MCP over stdio (for harnesses that spawn the server).
     Mcp,
@@ -187,10 +191,13 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let app = build_app(&cli.data_dir).await?;
     match cli.command {
-        Command::Serve { bind, socket, token, tailscale_logins } => {
+        Command::Serve { bind, socket, token, tailscale_logins, kb_url } => {
             let token = resolve_secret("MARGINALIA_TOKEN", token, std::env::var("MARGINALIA_TOKEN_FILE").ok())?;
             let listen = resolve_listen(bind, socket, std::env::var("HOST").ok(), std::env::var("PORT").ok())?;
-            serve(app, listen, token, tailscale_logins).await
+            // A blank value (an empty MARGINALIA_KB_URL= line) means no panel; anything else must parse.
+            let kb = kb_url.filter(|u| !u.trim().is_empty()).map(|u| api::KbLink::parse(&u)).transpose();
+            let kb = kb.map_err(|e| anyhow::anyhow!("--kb-url (MARGINALIA_KB_URL): {e}"))?;
+            serve(app, listen, token, tailscale_logins, api::Web { kb }).await
         }
         Command::Mcp => {
             // stdout carries the protocol; anything human-readable goes to stderr.
@@ -228,7 +235,13 @@ fn read_export(file: &Path) -> Result<LibraryExport> {
     serde_json::from_slice(&raw).with_context(|| format!("{} is not a Marginalia export", file.display()))
 }
 
-async fn serve(app: Arc<App>, listen: Listen, token: Option<String>, tailscale_logins: Vec<String>) -> Result<()> {
+async fn serve(
+    app: Arc<App>,
+    listen: Listen,
+    token: Option<String>,
+    tailscale_logins: Vec<String>,
+    web: api::Web,
+) -> Result<()> {
     let tailscale_logins: Vec<String> =
         tailscale_logins.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     if let Listen::Tcp(bind) = &listen {
@@ -260,7 +273,8 @@ async fn serve(app: Arc<App>, listen: Listen, token: Option<String>, tailscale_l
         (true, false) => format!("bearer token or Tailscale login ({})", trusted.join(", ")),
     };
     let llm = app.has_llm();
-    let router = api::router(app, api::Auth { token, tailscale_logins: trusted });
+    let kb_label = web.kb.as_ref().map(|kb| format!(" · kb panel {}", kb.url)).unwrap_or_default();
+    let router = api::router_with(app, api::Auth { token, tailscale_logins: trusted }, web);
 
     // Stop accepting on the signal and let in-flight requests finish. Long-lived MCP event streams never finish on
     // their own, so after SHUTDOWN_GRACE the remaining connections are dropped instead of hanging the stop.
@@ -275,7 +289,7 @@ async fn serve(app: Arc<App>, listen: Listen, token: Option<String>, tailscale_l
         Listen::Tcp(bind) => {
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("binding {bind}"))?;
             eprintln!(
-                "marginalia listening on http://{} (REST, MCP at /mcp) · auth {auth_label} · LLM {}",
+                "marginalia listening on http://{} (REST, MCP at /mcp) · auth {auth_label} · LLM {}{kb_label}",
                 listener.local_addr()?,
                 if llm { "on" } else { "off" },
             );
@@ -290,7 +304,7 @@ async fn serve(app: Arc<App>, listen: Listen, token: Option<String>, tailscale_l
                 tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
             socket_path = Some(path.clone());
             eprintln!(
-                "marginalia listening on unix:{} (REST, MCP at /mcp) · auth {auth_label} · LLM {}",
+                "marginalia listening on unix:{} (REST, MCP at /mcp) · auth {auth_label} · LLM {}{kb_label}",
                 path.display(),
                 if llm { "on" } else { "off" },
             );

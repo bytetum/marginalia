@@ -171,6 +171,7 @@
   function showLogin(message) {
     if (IN_APP) return showSetup({ message });
     $nav.hidden = true;
+    resetKb();
     const input = h('input', { type: 'password', placeholder: 'Access token', autocomplete: 'current-password', 'aria-label': 'Access token', required: true });
     const status = h('p', { class: 'status error' }, message || '');
     const form = h('form', { class: 'row', onsubmit: async (ev) => {
@@ -482,7 +483,10 @@
     const link = webUrl(article.url);
     const meta = h('p', { class: 'meta' },
       link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, host(link) || 'Original') : article.url,
-      ' · ' + article.words + ' words · saved ' + fmtDate(article.saved_at));
+      ' · ' + article.words + ' words · saved ' + fmtDate(article.saved_at),
+      // Only an article with a highlight has a kb node (the sync script skips the rest), at most 15 minutes after it.
+      kbUrl && highlights.length ? [' · ', h('a', { href: kbNodeUrl(id), target: '_blank', rel: 'noopener noreferrer', title: 'Open this article\'s node in the kb panel',
+        onclick: (ev) => { if (ev.button === 0 && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey) { ev.preventDefault(); setKbOpen(true, kbNodeUrl(id)); } } }, 'Show in kb')] : null);
 
     const items = highlights.map((hl) => {
       const mark = markText(body, hl.text, hl.note);
@@ -667,6 +671,7 @@
     font: '<path d="M5 20 12 4l7 16M8 14h8"/>',
     prevChapter: '<path d="M11 17l-5-5 5-5M18 17l-5-5 5-5"/>',
     nextChapter: '<path d="M13 17l5-5-5-5M6 17l5-5-5-5"/>',
+    kb: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16M16.5 9h2M16.5 12h2M16.5 15h2"/>', // a page with a side panel
   };
   function icon(name) {
     const span = document.createElement('span');
@@ -848,6 +853,8 @@
       iconBtn('Search in the book', 'search', function () { openPanel('search', this); }),
       hlBtn,
       title,
+      // kb beside the book (the panel leaves the reader its own width on a wide screen; an overlay on a phone)
+      kbUrl ? h('button', { type: 'button', class: 'tb', 'aria-label': 'kb', title: 'Show kb beside the book', 'aria-pressed': String(kbOpen), 'data-kb-toggle': '', onclick: toggleKb }, icon('kb')) : null,
       h('a', { class: 'tb', href: '#/', 'aria-label': 'Close the book', title: 'Close' }, icon('close')));
     const chapterEl = h('span', { class: 'book-chapter' });
     const percentEl = h('span', { class: 'book-percent' });
@@ -1571,6 +1578,193 @@
     });
   }
 
+  // ---------- kb panel ----------
+  //
+  // The person's kb (their knowledge-base web app) beside the page, as the bb IDE shows it beside a thread. The server
+  // names it (`serve --kb-url`, returned as kb_url by GET /me) and allows its origin in frame-src; kb must name this
+  // page's origin in its own `--embed-origin`, or the browser refuses the frame.
+  //
+  // One iframe, made on first open and never moved or recreated: kb is an app with its own route and scroll, and
+  // moving a frame in the DOM reloads it. The panel is an <aside> on <body>, outside #app, so route() replacing #app
+  // leaves it alone; only "Show in kb" changes its src, which reloads kb at that node (accepted: it is what was asked).
+  //
+  // Wide screens: a side panel on the right whose width the person drags; the page (header, main, the book reader)
+  // gives up that much room through body.kb-side and --kb-w. Phones: a full-screen overlay with a close button.
+  // The breakpoint lives here only (KB_WIDE); the CSS keys on the body classes this code sets.
+  // Framed kb posts {type: 'kb.session'} to its parent for bb; nothing here listens for it, which is ignoring it.
+  // The Tauri app shows none of this: kb would refuse to be framed by its tauri:// origin.
+
+  const KB_OPEN_KEY = 'marginalia.kb.open'; // '1' when the side panel was left open (wide screens only)
+  const KB_WIDTH_KEY = 'marginalia.kb.width';
+  const KB_WIDE = window.matchMedia('(min-width: 800px)');
+  const KB_MIN = 280; // narrower and kb's own sidebar and toolbar do not fit
+  const KB_KEEP = 320; // the page always keeps at least this much
+  const KB_STEP = 24; // one arrow key press on the handle; Shift for four
+  let kbUrl = null; // kb's page, no trailing slash, or null: not configured (or not signed in yet)
+  let kbLoaded = false; // /me answered for this sign-in
+  let kbOpen = false;
+  let kbSrc = ''; // what the frame was last pointed at (cross-origin: its current location cannot be read)
+  let kbFrame = null;
+  let kbOpener = null; // focus goes back here when the overlay closes
+
+  const $kbToggle = document.getElementById('kb-toggle');
+  const kbOut = h('a', { class: 'kb-out', target: '_blank', rel: 'noopener noreferrer' }, 'Open in new tab');
+  const kbBar = h('div', { class: 'kb-bar' },
+    h('span', { class: 'kb-name' }, 'kb'), kbOut,
+    h('button', { type: 'button', class: 'tb', 'aria-label': 'Close kb', title: 'Close kb', onclick: () => setKbOpen(false) }, icon('close')));
+  const kbHandle = h('div', { class: 'kb-handle', role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Resize the kb panel', 'aria-controls': 'kb-pane', title: 'Drag to resize' });
+  const kbBody = h('div', { class: 'kb-body' });
+  const kbPane = h('aside', { id: 'kb-pane', 'aria-label': 'kb', hidden: true }, kbHandle, kbBar, kbBody);
+  document.body.append(kbPane);
+
+  const kbMax = () => Math.max(KB_MIN, window.innerWidth - KB_KEEP);
+  const clampKb = (w) => Math.round(Math.min(kbMax(), Math.max(KB_MIN, w)));
+  let kbWidth = clampKb(+localStorage.getItem(KB_WIDTH_KEY) || window.innerWidth * 0.4);
+  const saveKbWidth = () => { try { localStorage.setItem(KB_WIDTH_KEY, String(kbWidth)); } catch (_) { /* private mode */ } };
+
+  // One custom property sizes the panel, the body's right padding and the book reader's right edge together.
+  function setKbWidth(w) {
+    kbWidth = clampKb(w);
+    document.documentElement.style.setProperty('--kb-w', kbWidth + 'px');
+    kbHandle.setAttribute('aria-valuemin', String(KB_MIN));
+    kbHandle.setAttribute('aria-valuemax', String(kbMax()));
+    kbHandle.setAttribute('aria-valuenow', String(kbWidth));
+    kbHandle.setAttribute('aria-valuetext', kbWidth + ' pixels wide');
+  }
+
+  // Draws the current state: whether the panel shows, as a side panel or an overlay, and every toggle's aria-pressed
+  // (the nav button and, while a book is open, the one in its toolbar: both carry data-kb-toggle).
+  function applyKb() {
+    const on = !!kbUrl && kbOpen;
+    const wide = KB_WIDE.matches;
+    kbPane.hidden = !on;
+    document.body.classList.toggle('kb-side', on && wide);
+    document.body.classList.toggle('kb-over', on && !wide);
+    $kbToggle.hidden = !kbUrl;
+    for (const b of document.querySelectorAll('[data-kb-toggle]')) b.setAttribute('aria-pressed', String(on));
+  }
+
+  // `url`: a kb page to show (a node); none keeps whatever the frame shows, or kb's home on first open.
+  function setKbOpen(open, url) {
+    if (!kbUrl) return;
+    const wasOpen = kbOpen;
+    kbOpen = open;
+    if (open) {
+      const want = url || kbSrc || kbUrl + '/';
+      if (!kbFrame) {
+        kbFrame = h('iframe', { title: 'kb', src: want, allow: 'clipboard-read; clipboard-write; fullscreen' });
+        kbBody.append(kbFrame);
+      } else if (url || want !== kbSrc) {
+        // An explicit url ("Show in kb") always navigates: the person may have clicked elsewhere inside kb since,
+        // and kbSrc only records what we last asked for, not where the frame is now.
+        kbFrame.src = want;
+      }
+      kbSrc = want;
+      kbOut.href = want;
+      setKbWidth(kbWidth); // the window may have changed since
+    }
+    // Only the side panel's state is remembered: an overlay is a moment's look on a phone, not a layout.
+    if (KB_WIDE.matches) { try { localStorage.setItem(KB_OPEN_KEY, open ? '1' : '0'); } catch (_) { /* private mode */ } }
+    applyKb();
+    if (!KB_WIDE.matches) {
+      if (open && !wasOpen) { kbOpener = document.activeElement; kbBar.querySelector('button').focus(); }
+      else if (!open && wasOpen && kbOpener && kbOpener.isConnected) kbOpener.focus();
+    }
+  }
+  const toggleKb = () => setKbOpen(!kbOpen);
+
+  // Asked once per sign-in, from route(); a failure (an old server, a network blip) leaves kb off until the next try.
+  async function loadKb() {
+    if (IN_APP || kbLoaded) return;
+    try {
+      const me = await api('/me');
+      kbUrl = me && typeof me.kb_url === 'string' && webUrl(me.kb_url) ? me.kb_url.replace(/\/+$/, '') : null;
+      kbLoaded = true;
+    } catch (e) {
+      if (e instanceof AuthError) throw e;
+      kbUrl = null;
+    }
+    // Phones start closed; a wide screen gets back the panel it was left with.
+    if (kbUrl && KB_WIDE.matches && localStorage.getItem(KB_OPEN_KEY) === '1') setKbOpen(true);
+    else applyKb();
+  }
+
+  // Signed out: the panel goes (the frame is kept, hidden) until the next sign-in asks /me again.
+  function resetKb() {
+    kbUrl = null;
+    kbLoaded = false;
+    applyKb();
+  }
+
+  // The kb node the sync script (deploy/marginalia-kb-sync.py) makes for an article with highlights.
+  const kbNodeUrl = (articleId) => kbUrl + '/node/' + encodeURIComponent('mg-a-' + articleId);
+
+  $kbToggle.dataset.kbToggle = '';
+  $kbToggle.addEventListener('click', toggleKb);
+
+  // Crossing the breakpoint (a window resized, a tablet rotated): a side panel does not turn into an overlay that
+  // covers the page unasked; going wide brings back the side panel if it was left open there.
+  KB_WIDE.addEventListener('change', () => {
+    if (!kbUrl) return;
+    if (!KB_WIDE.matches) { kbOpen = false; applyKb(); return; }
+    if (localStorage.getItem(KB_OPEN_KEY) === '1') setKbOpen(true);
+    else applyKb();
+  });
+  // Re-clamp to the new window without saving: making the window small for a moment must not lose the chosen width.
+  let kbResizeRaf = 0;
+  window.addEventListener('resize', () => {
+    cancelAnimationFrame(kbResizeRaf);
+    kbResizeRaf = requestAnimationFrame(() => {
+      const saved = +localStorage.getItem(KB_WIDTH_KEY);
+      setKbWidth(saved || kbWidth);
+    });
+  });
+
+  // Dragging the handle. Pointer capture keeps the moves coming when the pointer runs over the frame, and body.kb-drag
+  // turns off the frame's pointer events and text selection meanwhile: otherwise the iframe swallows the drag.
+  // Moves are applied once per frame: the book reader repaginates on every width change.
+  let kbDrag = null;
+  kbHandle.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || !document.body.classList.contains('kb-side')) return;
+    ev.preventDefault();
+    kbHandle.setPointerCapture(ev.pointerId);
+    kbDrag = { id: ev.pointerId, x: ev.clientX, raf: 0 };
+    document.body.classList.add('kb-drag');
+  });
+  kbHandle.addEventListener('pointermove', (ev) => {
+    if (!kbDrag || ev.pointerId !== kbDrag.id) return;
+    kbDrag.x = ev.clientX;
+    if (!kbDrag.raf) kbDrag.raf = requestAnimationFrame(() => { if (kbDrag) { kbDrag.raf = 0; setKbWidth(window.innerWidth - kbDrag.x); } });
+  });
+  const endKbDrag = (ev) => {
+    if (!kbDrag || ev.pointerId !== kbDrag.id) return;
+    cancelAnimationFrame(kbDrag.raf);
+    setKbWidth(window.innerWidth - kbDrag.x);
+    kbDrag = null;
+    document.body.classList.remove('kb-drag');
+    saveKbWidth();
+  };
+  kbHandle.addEventListener('pointerup', endKbDrag);
+  kbHandle.addEventListener('pointercancel', endKbDrag);
+  kbHandle.addEventListener('lostpointercapture', endKbDrag);
+  // The keyboard way: arrows move the edge (left widens the panel), Home and End go to the limits. preventDefault also
+  // keeps the book reader's own arrow keys (page turns, see onKey) from acting.
+  kbHandle.addEventListener('keydown', (ev) => {
+    const step = ev.shiftKey ? KB_STEP * 4 : KB_STEP;
+    const to = { ArrowLeft: kbWidth + step, ArrowRight: kbWidth - step, Home: kbMax(), End: KB_MIN }[ev.key];
+    if (to === undefined) return;
+    ev.preventDefault();
+    setKbWidth(to);
+    saveKbWidth();
+  });
+  // Escape closes the overlay (from its bar; a key pressed inside kb stays in kb's document).
+  kbPane.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || !document.body.classList.contains('kb-over')) return;
+    ev.preventDefault();
+    setKbOpen(false);
+  });
+  setKbWidth(kbWidth);
+
   // ---------- routing ----------
 
   async function route() {
@@ -1583,6 +1777,8 @@
     $logout.hidden = !IN_APP && tokenless && !getToken(); // nothing to sign out of without a token
     const parts = location.hash.replace(/^#\/?/, '').split('/');
     try {
+      await loadKb(); // once per sign-in; the views below need kbUrl
+      if (my !== nav) return;
       if (parts[0] === 'settings' && IN_APP) showSetup({ settings: true });
       else if (parts[0] === 'a' && parts[1]) await readerView(decodeURIComponent(parts[1]), my);
       else if (parts[0] === 's' && parts[1]) await synthesisView(decodeURIComponent(parts[1]), my);
